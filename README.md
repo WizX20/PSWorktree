@@ -131,7 +131,7 @@ git wt clean                 # remove worktrees whose branch already landed on o
 
 With [the `wt` command](#optional-the-wt-command) — or [the bash function](#optional-wt-in-git-bash-and-wsl) — drop the `git`: `wt add feature/login` also cd's you into the new worktree, and Enter in the picker takes you there. Help is `git wt help` — `git wt --help` is answered by git itself, with what the alias runs.
 
-`wt clean` ends in a checklist rather than a blunt y/N. Every candidate starts ticked: Space unticks what should stay, Tab ticks or unticks every row shown, typing filters the list (ticks survive it), and Enter removes what is ticked; the footer counts the ticked rows and the space they free. Without a console to draw on — output piped, say — it asks in a menu instead: everything, only the merged/squashed ones, only the never-diverged ones, only orphan directories, or by name with Tab completion. Nothing with uncommitted or untracked work is removed unless you say `-Force`, and `-Force` tells you what it is about to delete. Every candidate is measured first, so the table shows what each one holds, `-DryRun` says how much a clean would free, and the closing line reports what it reclaimed — `node_modules`, `bin/` and `obj/` included.
+`wt clean` shows its table as a checklist rather than ending in a blunt y/N: a box in front of every row. What clean would remove starts ticked, what it would keep starts unticked. Space ticks or unticks, Tab ticks or unticks every row shown, typing filters the list (ticks survive it), and Enter removes what is ticked; the footer counts the ticked rows and the space they free. Ticking a row clean would keep (an older branch that never merged, one whose PR was closed, a dirty or locked worktree) removes it by force: the row turns red, and Enter first lists the work it holds and asks y/N. The main worktree, the one you are in and the base branch have no box. Without a console to draw on — output piped, say — it prints the table and asks in a menu instead: everything, only the merged/squashed ones, only the never-diverged ones, only orphan directories, or by name with Tab completion. Outside the checklist, nothing with uncommitted or untracked work is removed unless you say `-Force`, and `-Force` tells you what it is about to delete. Every candidate is measured first, so the table shows what each one holds, `-DryRun` says how much a clean would free, and the closing line reports what it reclaimed — `node_modules`, `bin/` and `obj/` included.
 
 ## Help: `git wt help`
 
@@ -145,9 +145,9 @@ git runs an alias in a child process, which cannot move your shell, so wherever 
 below says cd, plain 'git wt' prints the path instead.
 
 USAGE:
-  wt                          interactive picker: Up/Down move, ENTER cd, DEL remove the
-                              highlighted worktree (asks first), ESC cancel; type to
-                              filter the list, ESC clears an active filter
+  wt                          interactive picker: Up/Down/PgUp/PgDn move, ENTER cd, DEL
+                              removes the highlighted worktree (asks first), ESC cancel;
+                              type to filter the list, ESC clears an active filter
   wt list                     print a static table (Cur/Name/Branch/Head)
   wt <name>                   cd to a worktree (exact or prefix match)
   wt add <branch> [base]      create a worktree under .claude/worktrees/ and cd in
@@ -162,7 +162,7 @@ USAGE:
                               local branch. Base defaults to origin/acceptance, else
                               origin/main|master, else origin/HEAD (alias: wt prune)
        -DryRun        only show what would go, and how much disk it would free
-       -Yes           skip the checklist and take everything listed
+       -Yes           skip the checklist and take everything marked remove
        -IncludeGone   also take branches whose upstream was deleted but whose
                       content was not found on the base (closed-unmerged PRs)
        -KeepBranch    remove the worktree, keep the local branch
@@ -187,12 +187,20 @@ NOTES:
     filter, a second ESC closes the picker. DEL removes the highlighted worktree after
     a y/N confirmation - it refuses main and current, and offers -Force only when git
     keeps the directory back.
-  - clean ends in a checklist, not a y/N: every candidate starts ticked; Up/Down move,
+  - the picker and the clean checklist never grow past the window: with more worktrees
+    than fit, the list scrolls with the highlight, a line under it counts the rows out
+    of sight, and PgUp/PgDn move a page at a time.
+  - clean shows its table as a checklist, with a box in front of every row: what it
+    would remove starts ticked, what it would keep starts unticked. Up/Down move,
     SPACE ticks or unticks, TAB ticks every row shown (or unticks them, when all are),
-    type to filter - ticks survive it - ENTER removes what is ticked, ESC cancels. The
-    footer counts the ticked rows and the space they free. -Yes skips it. Without a
-    console to draw on, a menu instead: all, only merged/squashed, only no-commits/
-    untracked, only orphan dirs, or 's' to type names/branches (Tab completes).
+    type to filter - ticks survive it - ENTER removes what is ticked, ESC cancels.
+    Ticking a row clean would keep (not merged, gone, dirty, locked, detached) removes
+    it by force: it turns red, and ENTER first lists what it holds and asks y/N - no
+    keeps those and removes the rest. The main worktree, the current one and the base
+    branch have no box. The footer counts the ticked rows and the space they free.
+    -Yes skips it. Without a console to draw on, the table and a menu instead: all,
+    only merged/squashed, only no-commits/untracked, only orphan dirs, or 's' to type
+    names/branches (Tab completes).
   - worktrees land in <repo>/.claude/worktrees/ when the repo has a .claude dir,
     else in <repo>/.worktrees/. 'checkout' on an already-checked-out branch just cd's.
   - rm without -Force lets git do the delete, so it can hit MAX_PATH on deep

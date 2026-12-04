@@ -402,14 +402,104 @@ Describe 'worktree lifecycle' {
     }
 }
 
+Describe 'list component' {
+    # The block the picker and the clean checklist draw in - sizing and scrolling, no console.
+    It 'gives every item a row when they fit, else what the window leaves plus a scroll line' {
+        InModuleScope PSWorktree {
+            $l = Get-WtListLayout 10 5 1 40
+            $l.Rows | Should -Be 10; $l.Scroll | Should -BeFalse
+            $l = Get-WtListLayout 60 5 1 40                              # 40 - 5 - 1 - 1 slack - 1 scroll line
+            $l.Rows | Should -Be 32; $l.Scroll | Should -BeTrue
+            (Get-WtListLayout 60 5 1 8).Rows | Should -Be 3             # never fewer than three
+            (Get-WtListLayout 0 5 0 40).Rows | Should -Be 1             # room for 'nothing matches'
+        }
+    }
+
+    It 'scrolls only as far as the selection needs, and never past the end' {
+        InModuleScope PSWorktree {
+            Get-WtListWindow 50 0 10 0 | Should -Be 0
+            Get-WtListWindow 50 9 10 0 | Should -Be 0
+            Get-WtListWindow 50 10 10 0 | Should -Be 1                  # one step down: one row
+            Get-WtListWindow 50 49 10 1 | Should -Be 40                 # End
+            Get-WtListWindow 50 45 10 40 | Should -Be 40                # inside the window: stays
+            Get-WtListWindow 50 3 10 40 | Should -Be 3                  # back up past the top
+            Get-WtListWindow 12 5 10 30 | Should -Be 2                  # list shrank: slides back
+            Get-WtListWindow 8 7 10 5 | Should -Be 0                    # fits: no scroll at all
+        }
+    }
+
+    It 'moves by row with wrap-around, and by page stopping at the ends' {
+        InModuleScope PSWorktree {
+            Move-WtListSel 'UpArrow' 0 50 10 | Should -Be 49
+            Move-WtListSel 'DownArrow' 49 50 10 | Should -Be 0
+            Move-WtListSel 'PageDown' 3 50 10 | Should -Be 13
+            Move-WtListSel 'PageDown' 45 50 10 | Should -Be 49
+            Move-WtListSel 'PageUp' 4 50 10 | Should -Be 0
+            Move-WtListSel 'End' 4 50 10 | Should -Be 49
+            Move-WtListSel 'Home' 4 50 10 | Should -Be 0
+            Move-WtListSel 'Spacebar' 4 50 10 | Should -BeNullOrEmpty
+            Move-WtListSel 'DownArrow' 0 0 10 | Should -Be 0             # empty list: stays put
+        }
+    }
+
+    It 'says what is scrolled out of sight' {
+        InModuleScope PSWorktree {
+            (Get-WtListScrollLine 50 0 10).T -join '' | Should -Match '^  v 40 more below'
+            (Get-WtListScrollLine 50 5 15).T -join '' | Should -Match '\^ 5 more above   v 35 more below'
+            (Get-WtListScrollLine 50 40 50).T -join '' | Should -Match '^  \^ 40 more above   pgup/pgdn page$'
+            (Get-WtListScrollLine 10 0 10).T -join '' | Should -Be ''
+        }
+    }
+
+    It 'lets the checklist page through its rows' {
+        InModuleScope PSWorktree {
+            $rows = 1..30 | ForEach-Object { [pscustomobject]@{ Name = "wt$_"; Branch = "b$_"; Path = "p$_"; Bytes = 0; Remove = $true } }
+            $s = New-WtChecklistState $rows
+            $s.Page = 8
+            Invoke-WtChecklistKey $s 'PageDown' ([char]0)
+            Invoke-WtChecklistKey $s 'PageDown' ([char]0)
+            $s.View[$s.Sel].Name | Should -Be 'wt17'
+            Invoke-WtChecklistKey $s 'PageUp' ([char]0)
+            $s.View[$s.Sel].Name | Should -Be 'wt9'
+        }
+    }
+}
+
 Describe 'clean checklist keys' {
     # The checklist's state, one key at a time - no console involved.
     BeforeAll {
         $script:checkRows = @(
-            [pscustomobject]@{ Name = 'feat-merged'; Branch = 'feat-merged'; Path = 'p1'; Bytes = 3MB },
-            [pscustomobject]@{ Name = 'feat-squashed'; Branch = 'feat-squashed'; Path = 'p2'; Bytes = 12KB },
-            [pscustomobject]@{ Name = 'leftover'; Branch = '-'; Path = 'p3'; Bytes = 0 }
+            [pscustomobject]@{ Name = 'feat-merged'; Branch = 'feat-merged'; Path = 'p1'; Bytes = 3MB; Remove = $true },
+            [pscustomobject]@{ Name = 'feat-squashed'; Branch = 'feat-squashed'; Path = 'p2'; Bytes = 12KB; Remove = $true },
+            [pscustomobject]@{ Name = 'leftover'; Branch = '-'; Path = 'p3'; Bytes = 0; Remove = $true }
         )
+        $script:mixedRows = @(
+            [pscustomobject]@{ Name = 'feat-merged'; Branch = 'feat-merged'; Path = 'p1'; Bytes = 3MB; Remove = $true; Fixed = $false; Action = 'remove'; Why = '' },
+            [pscustomobject]@{ Name = 'feat-open'; Branch = 'feat-open'; Path = 'p2'; Bytes = 0; Remove = $false; Fixed = $false; Action = 'keep (not merged)'; Why = 'not merged' },
+            [pscustomobject]@{ Name = 'repo'; Branch = 'main'; Path = 'p3'; Bytes = 0; Remove = $false; Fixed = $true; Action = 'keep (main worktree)'; Why = 'main worktree' }
+        )
+    }
+
+    It 'ticks only what clean would take; a keep row can be ticked by force, a fixed row never' {
+        InModuleScope PSWorktree -Parameters @{ Rows = $script:mixedRows } {
+            param($Rows)
+            $s = New-WtChecklistState $Rows
+            (Get-WtChecklistPicked $s).Name | Should -Be @('feat-merged')
+            Get-WtChecklistAction $Rows[1] $false | Should -Be 'keep (not merged)'
+            Invoke-WtChecklistKey $s 'DownArrow' ([char]0)
+            Invoke-WtChecklistKey $s 'Spacebar' ' '
+            (Get-WtChecklistPicked $s).Name | Should -Be @('feat-merged', 'feat-open')
+            Get-WtChecklistAction $Rows[1] $true | Should -Be 'force remove (not merged)'
+            Get-WtChecklistFooter $s 'worktree(s)' | Should -Match '2 of 2 selected, 3 MB \+ 1 forced \(not measured\)'
+            Invoke-WtChecklistKey $s 'DownArrow' ([char]0)                 # the main worktree
+            Invoke-WtChecklistKey $s 'Spacebar' ' '
+            @(Get-WtChecklistPicked $s).Count | Should -Be 2
+            Get-WtChecklistAction $Rows[2] $false | Should -Be 'keep (main worktree)'
+            Invoke-WtChecklistKey $s 'Tab' "`t"                            # all open rows ticked: untick
+            @(Get-WtChecklistPicked $s).Count | Should -Be 0
+            Invoke-WtChecklistKey $s 'Tab' "`t"
+            (Get-WtChecklistPicked $s).Name | Should -Be @('feat-merged', 'feat-open')
+        }
     }
 
     It 'starts with every row ticked; space unticks the highlighted one' {
@@ -590,11 +680,48 @@ Describe 'clean' {
 
     It 'with a console, removes only what the checklist hands back' {
         Mock -ModuleName PSWorktree Test-WtConsole { $true }
-        Mock -ModuleName PSWorktree Show-CleanChecklist { $Doomed | Where-Object { $_.Name -eq 'feat-empty' } }
+        Mock -ModuleName PSWorktree Show-CleanChecklist { $Rows | Where-Object { $_.Name -eq 'feat-empty' } }
         $out = Get-WtOutput { wt clean -NoFetch }
         $out | Should -Match "removed 'feat-empty'"
         $out | Should -Match 'cleaned 1 of 1'
         (git worktree list).Count | Should -Be 4
+    }
+
+    It 'with a console, the checklist gets every row: the kept ones and the fixed main worktree too' {
+        Mock -ModuleName PSWorktree Test-WtConsole { $true }
+        Mock -ModuleName PSWorktree Show-CleanChecklist { }
+        Get-WtOutput { wt clean -NoFetch } | Out-Null
+        Should -Invoke -ModuleName PSWorktree Show-CleanChecklist -Times 1 -ParameterFilter {
+            $Rows.Count -eq 5 -and
+            @($Rows | Where-Object { $_.Remove }).Count -eq 3 -and
+            ($Rows | Where-Object { $_.Name -eq 'feat-open' }).Why -eq 'not merged' -and
+            @($Rows | Where-Object { $_.Fixed }).Count -eq 1
+        }
+    }
+
+    It 'force-removes a kept worktree ticked in the checklist, after a y/N that names its work' {
+        Set-Content -Path (Join-Path $script:repo '.worktrees\feat-open\draft.md') -Value 'wip'
+        Mock -ModuleName PSWorktree Test-WtConsole { $true }
+        Mock -ModuleName PSWorktree Show-CleanChecklist { $Rows | Where-Object { $_.Name -in 'feat-open', 'feat-empty' } }
+        Mock -ModuleName PSWorktree Read-Host { 'y' }
+        $out = Get-WtOutput { wt clean -NoFetch }
+        $out | Should -Match 'force-removing 1 worktree\(s\) that clean would keep'
+        $out | Should -Match 'feat-open\s+\[feat-open\]\s+not merged, 1 untracked file\(s\)'
+        $out | Should -Match "removed 'feat-open' \+ branch 'feat-open'"
+        $out | Should -Match 'cleaned 2 of 2'
+        @(git for-each-ref --format='%(refname:short)' refs/heads) | Should -Not -Contain 'feat-open'
+        Test-Path (Join-Path $script:repo '.worktrees\feat-open') | Should -BeFalse
+    }
+
+    It 'keeps the forced worktree on N and still removes the rest' {
+        Mock -ModuleName PSWorktree Test-WtConsole { $true }
+        Mock -ModuleName PSWorktree Show-CleanChecklist { $Rows | Where-Object { $_.Name -in 'feat-open', 'feat-empty' } }
+        Mock -ModuleName PSWorktree Read-Host { 'n' }
+        $out = Get-WtOutput { wt clean -NoFetch }
+        $out | Should -Match 'kept the forced ones'
+        $out | Should -Match "removed 'feat-empty'"
+        $out | Should -Match 'cleaned 1 of 1'
+        Test-Path (Join-Path $script:repo '.worktrees\feat-open') | Should -BeTrue
     }
 
     It 'removes nothing when the checklist is cancelled' {
