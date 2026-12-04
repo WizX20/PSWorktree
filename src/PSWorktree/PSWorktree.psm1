@@ -370,6 +370,100 @@ function Get-WtHintSegments {
         @{ T = 'type'; F = $key }, @{ T = ' to filter'; F = $dim }
     )
 }
+# The list block both the picker and the clean checklist draw in. Rows above the list (key
+# bar, header) and below it (footer) are the caller's; the component owns the rows in
+# between: how many fit in the window, which slice of the items they show, and a line that
+# says what is scrolled out of sight. Open it, draw a frame per key, close it.
+function Get-WtConsoleHeight {
+    $h = try { [Console]::WindowHeight } catch { $Host.UI.RawUI.WindowSize.Height }
+    if (-not $h -or $h -lt 1) { $h = 50 }
+    $h
+}
+function Get-WtListWindow {
+    # First item to show so $Sel stays in sight: scroll only as far as needed, never past
+    # the end - a list that shrank under a filter slides back up rather than leaving a gap.
+    param([int]$Count, [int]$Sel, [int]$Rows, [int]$Offset)
+    if ($Rows -lt 1 -or $Count -le $Rows) { return 0 }
+    if ($Sel -lt $Offset) { $Offset = $Sel }
+    elseif ($Sel -ge $Offset + $Rows) { $Offset = $Sel - $Rows + 1 }
+    [Math]::Max(0, [Math]::Min($Offset, $Count - $Rows))
+}
+function Get-WtListLayout {
+    # How many item rows the block gets: every item when they fit in the window, else what
+    # the window leaves after the caller's rows, the scroll line and one row of slack (the
+    # cursor ends below the block). Never fewer than three.
+    param([int]$Count, [int]$Above, [int]$Below, [int]$WindowHeight)
+    $Count = [Math]::Max(1, $Count)   # 'nothing matches' still needs its row
+    $room = $WindowHeight - $Above - $Below - 1
+    if ($Count -le $room) { return @{ Rows = $Count; Scroll = $false } }
+    @{ Rows = [Math]::Max(3, $room - 1); Scroll = $true }
+}
+function Open-WtList {
+    # Reserve the block's rows up-front so the buffer scrolls ONCE now; then anchor Top to
+    # the top of the reserved region. Avoids a stale top near the buffer bottom. The block
+    # keeps this height while a filter shrinks the list, so a frame always overwrites the last.
+    param([int]$Count, [int]$Above, [int]$Below)
+    $l = Get-WtListLayout $Count $Above $Below (Get-WtConsoleHeight)
+    $height = $Above + $l.Rows + [int]$l.Scroll + $Below
+    [Console]::CursorVisible = $false
+    for ($i = 0; $i -lt $height; $i++) { Write-Host '' }
+    $top = [Console]::CursorTop - $height
+    if ($top -lt 0) { $top = 0 }
+    @{ Top = $top; Height = $height; Rows = $l.Rows; Scroll = $l.Scroll; Offset = 0 }
+}
+function Write-WtListBody {
+    # One frame of the item rows: the slice around $Sel, drawn by $DrawRow ($item, $selected
+    # -> segments for Write-WtLine), blank rows up to the reserved height, then the scroll line.
+    param([hashtable]$List, [object[]]$Items, [int]$Sel, [scriptblock]$DrawRow, [string]$Empty)
+    $List.Offset = Get-WtListWindow $Items.Count $Sel $List.Rows $List.Offset
+    $end = [Math]::Min($Items.Count, $List.Offset + $List.Rows)
+    $shown = 0
+    for ($i = $List.Offset; $i -lt $end; $i++) {
+        Write-WtLine (& $DrawRow $Items[$i] ($i -eq $Sel))
+        $shown++
+    }
+    if (-not $Items.Count) { Write-WtLine @(@{ T = "  $Empty"; F = 'Yellow' }); $shown = 1 }
+    for ($i = $shown; $i -lt $List.Rows; $i++) { Write-WtLine @(@{ T = '' }) }
+    if ($List.Scroll) { Write-WtLine (Get-WtListScrollLine $Items.Count $List.Offset $end) }
+}
+function Get-WtListScrollLine {
+    # What is out of sight. Plain ASCII: a Windows PowerShell 5.1 console in a legacy code
+    # page draws arrows as '?'.
+    param([int]$Count, [int]$Offset, [int]$End)
+    $parts = @()
+    if ($Offset -gt 0) { $parts += "^ $Offset more above" }
+    if ($End -lt $Count) { $parts += "v $($Count - $End) more below" }
+    if (-not $parts) { return @(@{ T = '' }) }
+    @(@{ T = '  ' + ($parts -join '   ') + '   '; F = 'DarkGray' }, @{ T = 'pgup/pgdn'; F = 'Yellow' }, @{ T = ' page'; F = 'DarkGray' })
+}
+function Close-WtList {
+    # Blank the whole block and leave the cursor at its top, as if it was never drawn.
+    param([hashtable]$List)
+    [Console]::CursorVisible = $true
+    [Console]::SetCursorPosition(0, $List.Top)
+    $blank = ' ' * (Get-WtConsoleWidth)
+    for ($i = 0; $i -lt $List.Height; $i++) { Write-Host $blank }
+    [Console]::SetCursorPosition(0, $List.Top)
+}
+function Move-WtListSel {
+    # The movement keys of every list: up/down wrap, home/end, page up/down by $Page and
+    # stopping at the ends. Returns the new index, or $null for any other key.
+    param([string]$Key, [int]$Sel, [int]$Count, [int]$Page)
+    if (-not $Count) {
+        if ($Key -in 'UpArrow', 'DownArrow', 'Home', 'End', 'PageUp', 'PageDown') { return 0 }
+        return $null
+    }
+    $Page = [Math]::Max(1, $Page)
+    switch ($Key) {
+        'UpArrow' { return ($Sel - 1 + $Count) % $Count }
+        'DownArrow' { return ($Sel + 1) % $Count }
+        'Home' { return 0 }
+        'End' { return $Count - 1 }
+        'PageUp' { return [Math]::Max(0, $Sel - $Page) }
+        'PageDown' { return [Math]::Min($Count - 1, $Sel + $Page) }
+    }
+    $null
+}
 function Show-WorktreePicker {
     # Draw the list and report what the user asked for: @{ Action; Worktree; Filter }.
     # Kept apart from Select-Worktree so a removal runs outside the drawn block, with the
@@ -388,21 +482,34 @@ function Show-WorktreePicker {
     $sel = 0
     for ($i = 0; $i -lt $wts.Count; $i++) { if ((ConvertTo-Slash $wts[$i].Path) -eq $cur) { $sel = $i } }
     $rule = '  ' + ('-' * ($nameW + $brW + 13))
-    [Console]::CursorVisible = $false
-    # Reserve the block's rows up-front so the buffer scrolls ONCE now; then anchor $top to
-    # the top of the reserved region. Avoids a stale $top near the buffer bottom. Hint,
-    # header and rule take a row each, and every worktree keeps its row even while the
-    # filter hides it - the block must stay the height it reserved. The key bar gets a
-    # blank row on either side so it reads as a header, not as the first list row.
-    $rows = $All.Count + 5
-    for ($i = 0; $i -lt $rows; $i++) { Write-Host '' }
-    $top = [Console]::CursorTop - $rows
-    if ($top -lt 0) { $top = 0 }
+    # Key bar with a blank row on either side, so it reads as a header and not as the
+    # first list row; then column header and rule. The list component does the rest.
+    $list = Open-WtList $All.Count 5 0
+    $drawRow = {
+        param($w, [bool]$Selected)
+        $isCur = (ConvertTo-Slash $w.Path) -eq $cur
+        $mark = if ($isCur) { '*' } else { ' ' }
+        $nameCell = (Format-WtCell $w.Name $nameW) + '  '
+        $brCell = (Format-WtCell $w.Branch $brW) + '  '
+        if ($Selected) {
+            return @(
+                @{ T = "$mark "; F = 'Black'; B = 'Cyan' },
+                @{ T = $nameCell; F = 'Black'; B = 'Cyan' },
+                @{ T = $brCell; F = 'Black'; B = 'Cyan' },
+                @{ T = $w.Head; F = 'Black'; B = 'Cyan' })
+        }
+        $nameColor = if ($isCur) { 'Green' } else { 'White' }
+        @(
+            @{ T = "$mark "; F = 'Green' },
+            @{ T = $nameCell; F = $nameColor },
+            @{ T = $brCell; F = 'DarkGray' },
+            @{ T = $w.Head; F = 'DarkGray' })
+    }
     $result = @{ Action = 'cancel'; Worktree = $null; Filter = $Filter }
     $done = $false
     try {
         while (-not $done) {
-            [Console]::SetCursorPosition(0, $top)
+            [Console]::SetCursorPosition(0, $list.Top)
             Write-WtLine @(@{ T = '' })
             Write-WtLine (Get-WtHintSegments $Filter $wts.Count $All.Count)
             Write-WtLine @(@{ T = '' })
@@ -411,38 +518,12 @@ function Show-WorktreePicker {
                 @{ T = (Format-WtCell 'BRANCH' $brW) + '  '; F = 'DarkGray' },
                 @{ T = 'HEAD'; F = 'DarkGray' })
             Write-WtLine @(@{ T = $rule; F = 'DarkGray' })
-            $shown = 0
-            foreach ($w in $wts) {
-                $isCur = (ConvertTo-Slash $w.Path) -eq $cur
-                $mark = if ($isCur) { '*' } else { ' ' }
-                $nameCell = (Format-WtCell $w.Name $nameW) + '  '
-                $brCell = (Format-WtCell $w.Branch $brW) + '  '
-                if ($shown -eq $sel) {
-                    Write-WtLine @(
-                        @{ T = "$mark "; F = 'Black'; B = 'Cyan' },
-                        @{ T = $nameCell; F = 'Black'; B = 'Cyan' },
-                        @{ T = $brCell; F = 'Black'; B = 'Cyan' },
-                        @{ T = $w.Head; F = 'Black'; B = 'Cyan' })
-                }
-                else {
-                    $nameColor = if ($isCur) { 'Green' } else { 'White' }
-                    Write-WtLine @(
-                        @{ T = "$mark "; F = 'Green' },
-                        @{ T = $nameCell; F = $nameColor },
-                        @{ T = $brCell; F = 'DarkGray' },
-                        @{ T = $w.Head; F = 'DarkGray' })
-                }
-                $shown++
-            }
-            if ($shown -eq 0) { Write-WtLine @(@{ T = "  nothing matches '$Filter'"; F = 'Yellow' }); $shown = 1 }
-            for ($i = $shown; $i -lt $All.Count; $i++) { Write-WtLine @(@{ T = '' }) }
+            Write-WtListBody $list $wts $sel $drawRow "nothing matches '$Filter'"
             $k = [Console]::ReadKey($true)
             $before = $Filter
+            $moved = Move-WtListSel ([string]$k.Key) $sel $wts.Count $list.Rows
+            if ($null -ne $moved) { $sel = $moved; continue }
             switch ($k.Key) {
-                'UpArrow' { if ($wts.Count) { $sel = ($sel - 1 + $wts.Count) % $wts.Count } }
-                'DownArrow' { if ($wts.Count) { $sel = ($sel + 1) % $wts.Count } }
-                'Home' { $sel = 0 }
-                'End' { $sel = [Math]::Max(0, $wts.Count - 1) }
                 'Enter' { if ($wts.Count) { $result.Action = 'open'; $result.Worktree = $wts[$sel]; $done = $true } }
                 'Delete' { if ($wts.Count) { $result.Action = 'remove'; $result.Worktree = $wts[$sel]; $done = $true } }
                 'Escape' { if ($Filter) { $Filter = '' } else { $done = $true } }
@@ -458,13 +539,7 @@ function Show-WorktreePicker {
             }
         }
     }
-    finally {
-        [Console]::CursorVisible = $true
-        [Console]::SetCursorPosition(0, $top)
-        $blank = ' ' * (Get-WtConsoleWidth)
-        for ($i = 0; $i -lt $rows; $i++) { Write-Host $blank }
-        [Console]::SetCursorPosition(0, $top)
-    }
+    finally { Close-WtList $list }
     $result.Filter = $Filter
     $result
 }
@@ -668,12 +743,14 @@ function Test-WtConsole {
 }
 function New-WtChecklistState {
     # Everything the checklist knows, kept apart from drawing so the keys can be tested
-    # without a console. Every row starts ticked: Enter right away takes what a plain clean
-    # would, and you untick what should stay.
+    # without a console. What a plain clean would take starts ticked, so Enter right away
+    # does just that; the rows it would keep start unticked, and ticking one forces it.
+    # Fixed rows (main, current, base branch) are shown but never ticked.
     param([object[]]$Rows)
     $ticked = @{}
-    foreach ($r in $Rows) { $ticked[$r.Path] = $true }
-    @{ Rows = $Rows; View = @($Rows); Filter = ''; Sel = 0; Ticked = $ticked; Result = $null }
+    foreach ($r in $Rows) { $ticked[$r.Path] = [bool]$r.Remove -and -not $r.Fixed }
+    # Page: how far PageUp/PageDown move - the drawn list sets it to the rows it shows.
+    @{ Rows = $Rows; View = @($Rows); Filter = ''; Sel = 0; Ticked = $ticked; Result = $null; Page = 10 }
 }
 function Invoke-WtChecklistKey {
     # One key press: moves, ticks or filters, or ends with Result = 'confirm' | 'cancel'.
@@ -682,15 +759,16 @@ function Invoke-WtChecklistKey {
     param([hashtable]$State, [string]$Key, [char]$Char)
     $view = $State.View
     $before = $State.Filter
+    $moved = Move-WtListSel $Key $State.Sel $view.Count $State.Page
+    if ($null -ne $moved) { $State.Sel = $moved; return }
     switch ($Key) {
-        'UpArrow' { if ($view.Count) { $State.Sel = ($State.Sel - 1 + $view.Count) % $view.Count } }
-        'DownArrow' { if ($view.Count) { $State.Sel = ($State.Sel + 1) % $view.Count } }
-        'Home' { $State.Sel = 0 }
-        'End' { $State.Sel = [Math]::Max(0, $view.Count - 1) }
-        'Spacebar' { if ($view.Count) { $p = $view[$State.Sel].Path; $State.Ticked[$p] = -not $State.Ticked[$p] } }
+        'Spacebar' {
+            if ($view.Count -and -not $view[$State.Sel].Fixed) { $p = $view[$State.Sel].Path; $State.Ticked[$p] = -not $State.Ticked[$p] }
+        }
         'Tab' {
-            $all = @($view | Where-Object { $State.Ticked[$_.Path] }).Count -eq $view.Count
-            foreach ($r in $view) { $State.Ticked[$r.Path] = -not $all }
+            $open = @($view | Where-Object { -not $_.Fixed })
+            $all = @($open | Where-Object { $State.Ticked[$_.Path] }).Count -eq $open.Count
+            foreach ($r in $open) { $State.Ticked[$r.Path] = -not $all }
         }
         'Enter' { $State.Result = 'confirm' }
         'Escape' { if ($State.Filter) { $State.Filter = '' } else { $State.Result = 'cancel' } }
@@ -720,88 +798,125 @@ function Get-WtChecklistHint {
     $head + @(
         @{ T = 'space'; F = $key }, @{ T = ' tick   '; F = $dim },
         @{ T = 'tab'; F = $key }, @{ T = ' all/none   '; F = $dim },
-        @{ T = 'enter'; F = $key }, @{ T = ' remove ticked   '; F = $dim },
+        @{ T = 'enter'; F = $key }, @{ T = ' remove selected   '; F = $dim },
         @{ T = 'esc'; F = $key }, @{ T = $(if ($Filter) { ' clears   ' } else { ' cancel   ' }); F = $dim },
         @{ T = 'type'; F = $key }, @{ T = ' to filter'; F = $dim }
     )
 }
+function Get-WtChecklistAction {
+    # The Action column follows the box: what happens to the row if Enter is pressed now.
+    param([object]$Row, [bool]$Ticked)
+    if ($Row.Fixed) { return "keep ($($Row.Why))" }
+    if ($Row.Remove) { if ($Ticked) { return $Row.Action } else { return 'keep' } }
+    if ($Ticked) { "force remove ($($Row.Why))" } else { "keep ($($Row.Why))" }
+}
+function Get-WtChecklistFooter {
+    # 'N of M ticked' over the rows that can be ticked, the space the measured ones free,
+    # and how many are forced - those were not measured, a clean would have kept them.
+    param([hashtable]$State, [string]$What)
+    $picked = @(Get-WtChecklistPicked $State)
+    $open = @($State.Rows | Where-Object { -not $_.Fixed }).Count
+    $forced = @($picked | Where-Object { -not $_.Remove }).Count
+    $bytes = [long]($picked | Measure-Object Bytes -Sum).Sum
+    $size = Format-WtSize $bytes
+    if ($forced) { $size += " + $forced forced (not measured)" }
+    "  $($picked.Count) of $open selected, $size - $What"
+}
 function Show-CleanChecklist {
-    # The candidates as a checklist, drawn like the picker: a block reserved up-front and
-    # redrawn per key. Returns the ticked rows, or nothing on Esc.
-    param([object[]]$Doomed, [string]$What)
-    $s = New-WtChecklistState $Doomed
+    # The clean table itself as a checklist, drawn like the picker: a block reserved
+    # up-front and redrawn per key. Returns the ticked rows, or nothing on Esc.
+    param([object[]]$Rows, [string]$What)
+    $s = New-WtChecklistState $Rows
     $w = @{}
     foreach ($c in 'Name', 'Branch', 'State', 'Dirty', 'Size') {
-        $w[$c] = [Math]::Max($c.Length, [int]($Doomed | ForEach-Object { ([string]$_.$c).Length } | Measure-Object -Maximum).Maximum)
+        $w[$c] = [Math]::Max($c.Length, [int]($Rows | ForEach-Object { ([string]$_.$c).Length } | Measure-Object -Maximum).Maximum)
     }
-    # Four for the box, two between columns; the branch gives way first, the name after.
-    $over = 4 + $w.Name + $w.Branch + $w.State + $w.Dirty + $w.Size + 2 * 4 + 2 - (Get-WtConsoleWidth)
+    # Six for the cursor and the box, two between columns; Action takes what is left. When
+    # that is too little to read, the branch gives way first, the name after.
+    $fixedW = { 6 + $w.Name + $w.Branch + $w.State + $w.Dirty + $w.Size + 2 * 5 }
+    $over = (& $fixedW) + 24 - (Get-WtConsoleWidth)
     foreach ($c in 'Branch', 'Name') {
         if ($over -le 0) { break }
         $take = [Math]::Max(0, [Math]::Min($over, $w[$c] - 8)); $w[$c] -= $take; $over -= $take
     }
+    $actionW = [Math]::Max(6, (Get-WtConsoleWidth) - (& $fixedW))
     $cells = {
-        param($r)
+        param($r, [string]$Action)
         (Format-WtCell ([string]$r.Name) $w.Name) + '  ' + (Format-WtCell ([string]$r.Branch) $w.Branch) + '  ' +
         (Format-WtCell ([string]$r.State) $w.State) + '  ' + (Format-WtCell ([string]$r.Dirty) $w.Dirty) + '  ' +
-        ([string]$r.Size).PadLeft($w.Size)
+        ([string]$r.Size).PadLeft($w.Size) + '  ' + (Format-WtCell $Action $actionW).TrimEnd()
     }
-    [Console]::CursorVisible = $false
-    # Hint (with a blank row either side), header, rule, one row per candidate - kept even
-    # while the filter hides it, so the block stays the height it reserved - and the footer.
-    $rows = $Doomed.Count + 7
-    for ($i = 0; $i -lt $rows; $i++) { Write-Host '' }
-    $top = [Console]::CursorTop - $rows
-    if ($top -lt 0) { $top = 0 }
+    # Key bar with a blank row on either side, column header and rule above the list, the
+    # footer below it; the list component fits the rows in between to the window.
+    $list = Open-WtList $Rows.Count 5 1
+    $s.Page = $list.Rows
+    $drawRow = {
+        param($r, [bool]$Selected)
+        $on = [bool]$s.Ticked[$r.Path]
+        $box = if ($r.Fixed) { '    ' } elseif ($on) { '[x] ' } else { '[ ] ' }
+        $text = & $cells $r (Get-WtChecklistAction $r $on)
+        if ($Selected) { return @(@{ T = '> ' + $box; F = 'Black'; B = 'Cyan' }, @{ T = $text; F = 'Black'; B = 'Cyan' }) }
+        # Ticked by force reads red: it takes work a plain clean would keep.
+        $boxColor = if (-not $on) { 'DarkGray' } elseif ($r.Remove) { 'Green' } else { 'Red' }
+        $rowColor = if (-not $on) { 'DarkGray' } elseif ($r.Remove) { 'White' } else { 'Red' }
+        @(@{ T = '  ' + $box; F = $boxColor }, @{ T = $text; F = $rowColor })
+    }
     try {
         while (-not $s.Result) {
-            [Console]::SetCursorPosition(0, $top)
+            [Console]::SetCursorPosition(0, $list.Top)
             Write-WtLine @(@{ T = '' })
-            Write-WtLine (Get-WtChecklistHint $s.Filter $s.View.Count $Doomed.Count)
+            Write-WtLine (Get-WtChecklistHint $s.Filter $s.View.Count $Rows.Count)
             Write-WtLine @(@{ T = '' })
             $header = [pscustomobject]@{ Name = 'NAME'; Branch = 'BRANCH'; State = 'STATE'; Dirty = 'DIRTY'; Size = 'SIZE' }
-            Write-WtLine @(@{ T = '      ' + (& $cells $header); F = 'DarkGray' })
-            Write-WtLine @(@{ T = '      ' + ('-' * (& $cells $header).Length); F = 'DarkGray' })
-            $shown = 0
-            foreach ($r in $s.View) {
-                $box = if ($s.Ticked[$r.Path]) { '[x] ' } else { '[ ] ' }
-                if ($shown -eq $s.Sel) {
-                    Write-WtLine @(@{ T = '> ' + $box; F = 'Black'; B = 'Cyan' }, @{ T = (& $cells $r); F = 'Black'; B = 'Cyan' })
-                }
-                else {
-                    $boxColor = if ($s.Ticked[$r.Path]) { 'Green' } else { 'DarkGray' }
-                    $rowColor = if ($s.Ticked[$r.Path]) { 'White' } else { 'DarkGray' }
-                    Write-WtLine @(@{ T = '  ' + $box; F = $boxColor }, @{ T = (& $cells $r); F = $rowColor })
-                }
-                $shown++
-            }
-            if ($shown -eq 0) { Write-WtLine @(@{ T = "  nothing matches '$($s.Filter)'"; F = 'Yellow' }); $shown = 1 }
-            for ($i = $shown; $i -lt $Doomed.Count; $i++) { Write-WtLine @(@{ T = '' }) }
-            $picked = @(Get-WtChecklistPicked $s)
-            $bytes = [long]($picked | Measure-Object Bytes -Sum).Sum
-            Write-WtLine @(@{ T = "  $($picked.Count) of $($Doomed.Count) ticked, $(Format-WtSize $bytes) - $What"; F = 'Cyan' })
+            $head = & $cells $header 'ACTION'
+            Write-WtLine @(@{ T = '      ' + $head; F = 'DarkGray' })
+            Write-WtLine @(@{ T = '      ' + ('-' * $head.Length); F = 'DarkGray' })
+            Write-WtListBody $list $s.View $s.Sel $drawRow "nothing matches '$($s.Filter)'"
+            Write-WtLine @(@{ T = (Get-WtChecklistFooter $s $What); F = 'Cyan' })
             $k = [Console]::ReadKey($true)
             Invoke-WtChecklistKey $s ([string]$k.Key) $k.KeyChar
         }
     }
-    finally {
-        [Console]::CursorVisible = $true
-        [Console]::SetCursorPosition(0, $top)
-        $blank = ' ' * (Get-WtConsoleWidth)
-        for ($i = 0; $i -lt $rows; $i++) { Write-Host $blank }
-        [Console]::SetCursorPosition(0, $top)
-    }
+    finally { Close-WtList $list }
     # Rows go out one by one: the caller wraps them in @(), and a wrapped empty array would
     # count as one row there.
     if ($s.Result -eq 'cancel') { return }
     Get-WtChecklistPicked $s
 }
+function Write-WtUntrackedWarning {
+    # Ignored files (generated config, node_modules) are gone silently - they are
+    # reproducible. Untracked-but-not-ignored ones are not, so name them first.
+    param([object[]]$Rows)
+    foreach ($d in ($Rows | Where-Object { $_.Dirty -eq 'untracked' })) {
+        $files = Get-UntrackedFiles $d.Path
+        $head = ($files | Select-Object -First 5 | ForEach-Object { "'$_'" }) -join ', '
+        if ($files.Count -gt 5) { $head += ", ... (+$($files.Count - 5))" }
+        Write-Host "  $($d.Name): deletes $($files.Count) untracked file(s): $head" -ForegroundColor Yellow
+    }
+}
+function Confirm-WtForcedClean {
+    # Rows ticked in the checklist that a plain clean would keep. Their branches carry work
+    # the base does not have, and their trees may hold edits: name all of it, then one y/N.
+    # No keeps them out and lets the rest go ahead.
+    param([object[]]$Forced)
+    Write-Host ''
+    Write-Host "force-removing $($Forced.Count) worktree(s) that clean would keep:" -ForegroundColor Red
+    foreach ($f in $Forced) {
+        if ($f.Dirty -eq '?') { $f.Dirty = Get-WorktreeDirtyState $f.Path }
+        $what = @($f.Why)
+        if ($f.Dirty -eq 'modified' -and $f.Why -ne 'uncommitted changes') { $what += 'uncommitted changes' }
+        if ($f.Dirty -eq 'untracked' -and $f.Why -notlike '*untracked*') { $what += "$((Get-UntrackedFiles $f.Path).Count) untracked file(s)" }
+        Write-Host "  $($f.Name)  [$($f.Branch)]  $($what -join ', ')" -ForegroundColor Yellow
+    }
+    Write-Host '  commits not pushed and files not committed in these are lost for good' -ForegroundColor DarkGray
+    $ok = (Read-Host 'remove these too? [y/N]').Trim().ToLower() -in 'y', 'yes'
+    if (-not $ok) { Write-Host 'kept the forced ones' -ForegroundColor DarkGray }
+    $ok
+}
 function Select-CleanTargets {
-    # The confirmation step: rather than one y/N over everything, a checklist of the
-    # candidates. Without a console to draw it on, a menu of the groups the table already
+    # Without a console to draw the checklist on: a menu of the groups the table already
     # shows, or a typed list.
     param([object[]]$Doomed, [string]$What)
-    if (Test-WtConsole) { return (Show-CleanChecklist $Doomed $What) }
     $merged = @($Doomed | Where-Object { $_.State -in 'merged', 'squashed' })
     $fresh = @($Doomed | Where-Object { $_.State -eq 'no-commits' -or $_.Dirty -eq 'untracked' })
     $orphans = @($Doomed | Where-Object { $_.State -eq 'orphan' })
@@ -845,29 +960,40 @@ function Clear-MergedWorktrees {
     $baseBranch = $baseRef -replace '^origin/', ''
     Write-Host "base: $baseRef" -ForegroundColor DarkGray
 
+    # Every row says why it stays (Why, without the switch that would take it) and whether
+    # the checklist may tick it anyway (Fixed: never - the main worktree, the one you are
+    # in, and the one holding the base branch).
     $rows = @()
+    $row = {
+        param($w, $State, $Dirty, $Action, $Why, [bool]$Remove, [bool]$Fixed)
+        [pscustomobject]@{ Name = $w.Name; Branch = $w.Branch; State = $State; Dirty = $Dirty; Action = $Action; Why = $Why; Path = $w.Path; Remove = $Remove; Fixed = $Fixed }
+    }
     foreach ($w in Get-Worktrees) {
         $p = ConvertTo-Slash $w.Path
         $skip = $null
         if ($p -eq $mainP) { $skip = 'main worktree' }
         elseif ($p -eq $cur) { $skip = 'current worktree' }
-        elseif ($w.Branch -eq '(detached)') { $skip = 'detached' }
         elseif ($w.Branch -eq $baseBranch) { $skip = 'base branch' }
         if ($skip) {
-            $rows += [pscustomobject]@{ Name = $w.Name; Branch = $w.Branch; State = '-'; Dirty = '-'; Action = "keep ($skip)"; Path = $w.Path; Remove = $false }
+            $rows += & $row $w '-' '-' "keep ($skip)" $skip $false $true
+            continue
+        }
+        if ($w.Branch -eq '(detached)') {
+            $rows += & $row $w '-' '?' 'keep (detached)' 'detached' $false $false
             continue
         }
         $m = Get-BranchMergeState $w.Branch $baseRef
         $state = $m.State
         $take = ($state -in 'merged', 'squashed', 'no-commits') -or ($state -eq 'gone' -and $IncludeGone)
         if (-not $take) {
-            $why = if ($state -eq 'gone') { 'gone upstream, content not in base - use -IncludeGone' } else { 'not merged' }
-            $rows += [pscustomobject]@{ Name = $w.Name; Branch = $w.Branch; State = $state; Dirty = '?'; Action = "keep ($why)"; Path = $w.Path; Remove = $false }
+            if ($state -eq 'gone') { $why = 'gone upstream, content not in base'; $hint = ' - use -IncludeGone' }
+            else { $why = 'not merged'; $hint = '' }
+            $rows += & $row $w $state '?' "keep ($why$hint)" $why $false $false
             continue
         }
         $dirty = Get-WorktreeDirtyState $w.Path
         if ($w.Locked -and -not $Force) {
-            $rows += [pscustomobject]@{ Name = $w.Name; Branch = $w.Branch; State = $state; Dirty = 'locked'; Action = 'keep (locked - use -Force)'; Path = $w.Path; Remove = $false }
+            $rows += & $row $w $state 'locked' 'keep (locked - use -Force)' 'locked' $false $false
             continue
         }
         if ($dirty -ne 'clean' -and -not $Force) {
@@ -876,10 +1002,10 @@ function Clear-MergedWorktrees {
             # otherwise: a new file nobody has added yet reads exactly like a stray one.
             $why = if ($dirty -eq 'modified') { 'uncommitted changes' }
             else { "$((Get-UntrackedFiles $w.Path).Count) untracked file(s)" }
-            $rows += [pscustomobject]@{ Name = $w.Name; Branch = $w.Branch; State = $state; Dirty = $dirty; Action = "keep ($why - use -Force)"; Path = $w.Path; Remove = $false }
+            $rows += & $row $w $state $dirty "keep ($why - use -Force)" $why $false $false
             continue
         }
-        $rows += [pscustomobject]@{ Name = $w.Name; Branch = $w.Branch; State = $state; Dirty = $dirty; Action = 'remove'; Path = $w.Path; Remove = $true }
+        $rows += & $row $w $state $dirty 'remove' '' $true $false
     }
 
     if ($Orphans) {
@@ -893,7 +1019,7 @@ function Clear-MergedWorktrees {
         if (Test-Path -LiteralPath $parent) {
             foreach ($dir in (Get-ChildItem -LiteralPath $parent -Directory -ErrorAction SilentlyContinue)) {
                 if ($known[(ConvertTo-Slash $dir.FullName).TrimEnd('/')]) { continue }
-                $rows += [pscustomobject]@{ Name = $dir.Name; Branch = '-'; State = 'orphan'; Dirty = 'unregistered'; Action = 'remove (directory only)'; Path = $dir.FullName; Remove = $true }
+                $rows += [pscustomobject]@{ Name = $dir.Name; Branch = '-'; State = 'orphan'; Dirty = 'unregistered'; Action = 'remove (directory only)'; Why = ''; Path = $dir.FullName; Remove = $true; Fixed = $false }
             }
         }
     }
@@ -909,30 +1035,43 @@ function Clear-MergedWorktrees {
         $r | Add-Member -NotePropertyName Size -NotePropertyValue $size
     }
 
-    Write-WtTable @($rows | Sort-Object { -not $_.Remove }, Name) 'Name', 'Branch', 'State', 'Dirty', 'Size', 'Action'
-
-    if (-not $doomed) { Write-Host 'nothing to clean' -ForegroundColor Green; return }
-    # Ignored files (generated config, node_modules) are gone silently - they are
-    # reproducible. Untracked-but-not-ignored ones are not, so name them first.
-    foreach ($d in ($doomed | Where-Object { $_.Dirty -eq 'untracked' })) {
-        $files = Get-UntrackedFiles $d.Path
-        $head = ($files | Select-Object -First 5 | ForEach-Object { "'$_'" }) -join ', '
-        if ($files.Count -gt 5) { $head += ", ... (+$($files.Count - 5))" }
-        Write-Host "  $($d.Name): deletes $($files.Count) untracked file(s): $head" -ForegroundColor Yellow
-    }
+    $rows = @($rows | Sort-Object { -not $_.Remove }, Name)
     $what = if ($KeepBranch) { 'worktree(s)' } else { 'worktree(s) + local branch(es)' }
-    if ($DryRun) {
-        $total = ($doomed | Measure-Object Bytes -Sum).Sum
-        Write-Host "dry run: would remove $($doomed.Count) $what, would free $(Format-WtSize $total)" -ForegroundColor Cyan
-        return
-    }
-    if (-not $Yes) {
-        $doomed = @(Select-CleanTargets $doomed $what)
+    # With a console the table IS the checklist: one block, a box in front of every row.
+    # The rows clean would keep can be ticked too - that removes them by force.
+    $checklist = -not $DryRun -and -not $Yes -and (Test-WtConsole) -and ($rows | Where-Object { -not $_.Fixed })
+    if ($checklist) {
+        $doomed = @(Show-CleanChecklist $rows $what)
         if (-not $doomed) { Write-Host 'nothing selected' -ForegroundColor Yellow; return }
+        $forced = @($doomed | Where-Object { -not $_.Remove })
+        if ($forced -and -not (Confirm-WtForcedClean $forced)) {
+            $doomed = @($doomed | Where-Object { $_.Remove })
+            if (-not $doomed) { Write-Host 'nothing removed' -ForegroundColor Yellow; return }
+        }
+        Write-WtUntrackedWarning @($doomed | Where-Object { $_.Remove })
         Write-Host "removing $($doomed.Count) $what" -ForegroundColor Cyan
+    }
+    else {
+        Write-WtTable $rows 'Name', 'Branch', 'State', 'Dirty', 'Size', 'Action'
+        if (-not $doomed) { Write-Host 'nothing to clean' -ForegroundColor Green; return }
+        Write-WtUntrackedWarning $doomed
+        if ($DryRun) {
+            $total = ($doomed | Measure-Object Bytes -Sum).Sum
+            Write-Host "dry run: would remove $($doomed.Count) $what, would free $(Format-WtSize $total)" -ForegroundColor Cyan
+            return
+        }
+        if (-not $Yes) {
+            $doomed = @(Select-CleanTargets $doomed $what)
+            if (-not $doomed) { Write-Host 'nothing selected' -ForegroundColor Yellow; return }
+            Write-Host "removing $($doomed.Count) $what" -ForegroundColor Cyan
+        }
     }
     $removed = 0; $freed = [long]0
     foreach ($d in $doomed) {
+        if (-not $d.Remove) {
+            # Ticked by force: not measured up-front, so measure now for the closing line.
+            $d.Bytes = Get-WtDirSize $d.Path; $d.Size = Format-WtSize $d.Bytes
+        }
         if ($d.Dirty -eq 'locked' -or (Get-Worktrees | Where-Object { $_.Path -eq $d.Path -and $_.Locked })) {
             git worktree unlock $d.Path 2>$null | Out-Null
         }
@@ -945,7 +1084,7 @@ function Clear-MergedWorktrees {
         git worktree prune   # drops the admin entry now that the directory is gone
         $removed++; $freed += $d.Bytes
         $msg = "removed '$($d.Name)'"
-        if (-not $KeepBranch -and $d.Branch -ne '-') {
+        if (-not $KeepBranch -and $d.Branch -notin '-', '(detached)') {
             git branch -D $d.Branch 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) { $msg += " + branch '$($d.Branch)'" }
             else { $msg += " (branch '$($d.Branch)' kept - delete failed)" }
@@ -1119,9 +1258,9 @@ git runs an alias in a child process, which cannot move your shell, so wherever 
 below says cd, plain 'git wt' prints the path instead.
 
 USAGE:
-  wt                          interactive picker: Up/Down move, ENTER cd, DEL remove the
-                              highlighted worktree (asks first), ESC cancel; type to
-                              filter the list, ESC clears an active filter
+  wt                          interactive picker: Up/Down/PgUp/PgDn move, ENTER cd, DEL
+                              removes the highlighted worktree (asks first), ESC cancel;
+                              type to filter the list, ESC clears an active filter
   wt list                     print a static table (Cur/Name/Branch/Head)
   wt <name>                   cd to a worktree (exact or prefix match)
   wt add <branch> [base]      create a worktree under .claude/worktrees/ and cd in
@@ -1136,7 +1275,7 @@ USAGE:
                               local branch. Base defaults to origin/acceptance, else
                               origin/main|master, else origin/HEAD (alias: wt prune)
        -DryRun        only show what would go, and how much disk it would free
-       -Yes           skip the checklist and take everything listed
+       -Yes           skip the checklist and take everything marked remove
        -IncludeGone   also take branches whose upstream was deleted but whose
                       content was not found on the base (closed-unmerged PRs)
        -KeepBranch    remove the worktree, keep the local branch
@@ -1161,12 +1300,20 @@ NOTES:
     filter, a second ESC closes the picker. DEL removes the highlighted worktree after
     a y/N confirmation - it refuses main and current, and offers -Force only when git
     keeps the directory back.
-  - clean ends in a checklist, not a y/N: every candidate starts ticked; Up/Down move,
+  - the picker and the clean checklist never grow past the window: with more worktrees
+    than fit, the list scrolls with the highlight, a line under it counts the rows out
+    of sight, and PgUp/PgDn move a page at a time.
+  - clean shows its table as a checklist, with a box in front of every row: what it
+    would remove starts ticked, what it would keep starts unticked. Up/Down move,
     SPACE ticks or unticks, TAB ticks every row shown (or unticks them, when all are),
-    type to filter - ticks survive it - ENTER removes what is ticked, ESC cancels. The
-    footer counts the ticked rows and the space they free. -Yes skips it. Without a
-    console to draw on, a menu instead: all, only merged/squashed, only no-commits/
-    untracked, only orphan dirs, or 's' to type names/branches (Tab completes).
+    type to filter - ticks survive it - ENTER removes what is ticked, ESC cancels.
+    Ticking a row clean would keep (not merged, gone, dirty, locked, detached) removes
+    it by force: it turns red, and ENTER first lists what it holds and asks y/N - no
+    keeps those and removes the rest. The main worktree, the current one and the base
+    branch have no box. The footer counts the ticked rows and the space they free.
+    -Yes skips it. Without a console to draw on, the table and a menu instead: all,
+    only merged/squashed, only no-commits/untracked, only orphan dirs, or 's' to type
+    names/branches (Tab completes).
   - worktrees land in <repo>/.claude/worktrees/ when the repo has a .claude dir,
     else in <repo>/.worktrees/. 'checkout' on an already-checked-out branch just cd's.
   - rm without -Force lets git do the delete, so it can hit MAX_PATH on deep
