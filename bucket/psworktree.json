@@ -1,10 +1,10 @@
 {
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "wt - git worktree helper for PowerShell: pick, cd, add, check out, rename, remove and clean worktrees, Claude Code's included.",
   "homepage": "https://github.com/WizX20/PSWorktree",
   "license": "BUSL-1.1",
-  "url": "https://github.com/WizX20/PSWorktree/releases/download/v1.3.0/PSWorktree-1.3.0.zip",
-  "hash": "008E2F472C52C130552033C9D7E25D954EB74400860AA3497AE93B448DF6D69A",
+  "url": "https://github.com/WizX20/PSWorktree/releases/download/v1.4.0/PSWorktree-1.4.0.zip",
+  "hash": "D74488964F68E8CC2B560E651800C0BD819DB3F4857A2ECB2DED353499C44F4D",
   "extract_dir": "PSWorktree",
   "psmodule": {
     "name": "PSWorktree"

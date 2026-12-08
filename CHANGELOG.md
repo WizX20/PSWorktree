@@ -6,6 +6,20 @@ New entries go in [changelog.d/](changelog.d/README.md), one file per pull reque
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-08
+
+### Added
+
+- feat: `wt clean` can force-remove worktrees it would keep (not merged, gone upstream, dirty, locked, detached): tick them in the checklist, and a y/N that names their work confirms it. The main worktree, the current one and the base branch cannot be ticked
+
+### Changed
+
+- feat: `wt clean` draws its table as the checklist, with a box in front of every row, instead of a separate checklist under the table; the Action column follows the box
+
+### Fixed
+
+- fix: the picker and the `wt clean` checklist fit in the window: a list longer than the console scrolls with the highlight, counts the rows out of sight, and PgUp/PgDn page through it
+
 ## [1.3.0] - 2026-11-03
 
 ### Added

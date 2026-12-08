@@ -1,1 +1,0 @@
-- feat: `wt clean` can force-remove worktrees it would keep (not merged, gone upstream, dirty, locked, detached): tick them in the checklist, and a y/N that names their work confirms it. The main worktree, the current one and the base branch cannot be ticked

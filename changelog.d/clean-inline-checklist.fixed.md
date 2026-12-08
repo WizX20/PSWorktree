@@ -1,1 +1,0 @@
-- fix: the picker and the `wt clean` checklist fit in the window: a list longer than the console scrolls with the highlight, counts the rows out of sight, and PgUp/PgDn page through it

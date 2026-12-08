@@ -1,1 +1,0 @@
-- feat: `wt clean` draws its table as the checklist, with a box in front of every row, instead of a separate checklist under the table; the Action column follows the box
