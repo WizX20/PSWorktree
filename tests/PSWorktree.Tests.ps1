@@ -13,6 +13,9 @@ BeforeAll {
     $script:onWindows = [System.Environment]::OSVersion.Platform -eq 'Win32NT'
     $script:ModulePath = Join-Path (Split-Path $PSScriptRoot -Parent) 'src\PSWorktree\PSWorktree.psd1'
     Import-Module $script:ModulePath -Force
+    # No update tips or checks unless a test asks for them, and never in the real %LOCALAPPDATA%.
+    $env:PSWORKTREE_NO_UPDATE_CHECK = '1'
+    $env:PSWORKTREE_HOME = Join-Path $TestDrive 'wt-home'
 
     # git needs an identity on a fresh runner; env vars keep it out of any config file.
     $env:GIT_AUTHOR_NAME = 'wt tests'; $env:GIT_AUTHOR_EMAIL = 'wt-tests@example.invalid'
@@ -81,7 +84,8 @@ Describe 'module surface' {
     It 'help documents every command' {
         $help = Get-WtOutput { wt --help }
         foreach ($cmd in 'wt list', 'wt add', 'wt checkout', 'wt rm', 'wt rename', 'wt clean', '-DryRun', '-Orphans',
-            'git wt', 'wt install git', 'wt install profile', 'wt install bash', 'wt uninstall', 'PSWORKTREE_CD_FILE') {
+            'git wt', 'wt install git', 'wt install profile', 'wt install bash', 'wt uninstall', 'PSWORKTREE_CD_FILE',
+            'wt update', 'wt update notify on|off', 'wt version') {
             $help | Should -Match ([regex]::Escape($cmd))
         }
     }
@@ -1009,4 +1013,267 @@ Describe 'wt install profile' {
         Get-WtOutput { wt uninstall profile } | Should -Match 'removed the wt command'
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($script:profilePath)) | Should -Be ([Convert]::ToBase64String($before))
     }
+}
+
+Describe 'updates' {
+    BeforeAll {
+        # The Scoop branch of `wt update` is Windows-only (WSL sends you to Windows); the
+        # suite runs it on Linux too, with Scoop itself mocked away.
+        $script:savedOnWindows = InModuleScope PSWorktree { $script:OnWindows }
+    }
+    BeforeEach {
+        $env:PSWORKTREE_HOME = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        InModuleScope PSWorktree { $script:OnWindows = $true }
+        Mock -ModuleName PSWorktree Get-WtLatestRelease { [version]'99.0.0' }
+        # Never a real Scoop, nor a real child process, from the suite.
+        Mock -ModuleName PSWorktree Invoke-WtScoopUpdate { 0 }
+        Mock -ModuleName PSWorktree Start-WtUpdateCheck { }
+    }
+    AfterEach {
+        InModuleScope PSWorktree -Parameters @{ Saved = $script:savedOnWindows } { $script:OnWindows = $Saved }
+        $env:PSWORKTREE_HOME = Join-Path $TestDrive 'wt-home'
+    }
+
+    It 'tells the install method from the module folder' {
+        $base = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $scoop = Join-Path $base 'scoop/apps/psworktree/current'
+        $clone = Join-Path $base 'clone'
+        $manual = Join-Path $base 'Modules/PSWorktree'
+        foreach ($d in $scoop, (Join-Path $clone '.git'), (Join-Path $clone 'src/PSWorktree'), $manual) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        $link = Join-Path $base 'scoop/modules/PSWorktree'
+        New-Item -ItemType Directory -Force -Path (Split-Path $link) | Out-Null
+        # A junction is what Scoop makes; Linux has symlinks instead.
+        $kind = if ($script:onWindows) { 'Junction' } else { 'SymbolicLink' }
+        New-Item -ItemType $kind -Path $link -Target $scoop | Out-Null
+        InModuleScope PSWorktree -Parameters @{ Scoop = $scoop; Clone = $clone; Manual = $manual; Link = $link } {
+            (Get-WtInstallMethod $Scoop).Method | Should -Be 'scoop'
+            (Get-WtInstallMethod $Link).Method | Should -Be 'scoop'
+            $c = Get-WtInstallMethod (Join-Path $Clone 'src/PSWorktree')
+            $c.Method | Should -Be 'checkout'
+            $c.Clone | Should -Be $Clone
+            (Get-WtInstallMethod $Manual).Method | Should -Be 'manual'
+        }
+    }
+
+    It 'knows a checkout that is a git worktree, whose .git is a file' {
+        $clone = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        New-Item -ItemType Directory -Force -Path (Join-Path $clone 'src/PSWorktree') | Out-Null
+        Set-Content -LiteralPath (Join-Path $clone '.git') -Value 'gitdir: elsewhere'
+        InModuleScope PSWorktree -Parameters @{ Clone = $clone } {
+            (Get-WtInstallMethod (Join-Path $Clone 'src/PSWorktree')).Method | Should -Be 'checkout'
+        }
+    }
+
+    It 'tells a global Scoop install apart, and leaves its update to an elevated shell' {
+        $base = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $g = Join-Path $base 'gscoop/apps/psworktree/current'
+        New-Item -ItemType Directory -Force -Path $g | Out-Null
+        $saved = $env:SCOOP_GLOBAL
+        $env:SCOOP_GLOBAL = Join-Path $base 'gscoop'
+        try {
+            InModuleScope PSWorktree -Parameters @{ G = $g } {
+                $m = Get-WtInstallMethod $G
+                $m.Method | Should -Be 'scoop'
+                $m.Global | Should -BeTrue
+                Get-WtUpdateCommand $m | Should -Match 'scoop update psworktree --global'
+            }
+        }
+        finally { $env:SCOOP_GLOBAL = $saved }
+        Mock -ModuleName PSWorktree Get-WtInstallMethod { [pscustomobject]@{ Method = 'scoop'; Path = 'C:\ProgramData\scoop\apps\psworktree\current'; Clone = ''; Global = $true } }
+        Get-WtOutput { wt update -Yes } | Should -Match 'elevated shell: scoop update; scoop update psworktree --global'
+        Should -Invoke -ModuleName PSWorktree Invoke-WtScoopUpdate -Times 0 -Exactly
+    }
+
+    It 'wt update on a checkout says to pull, and runs nothing' {
+        Mock -ModuleName PSWorktree Get-WtInstallMethod { [pscustomobject]@{ Method = 'checkout'; Path = 'C:\c\src\PSWorktree'; Clone = 'C:\c'; Global = $false } }
+        $out = Get-WtOutput { wt update }
+        $out | Should -Match 'wt 99\.0\.0 is out'
+        $out | Should -Match "git -C 'C:\\c' pull"
+        Should -Invoke -ModuleName PSWorktree Invoke-WtScoopUpdate -Times 0 -Exactly
+    }
+
+    It 'wt update on a manual install points at the download' {
+        Mock -ModuleName PSWorktree Get-WtInstallMethod { [pscustomobject]@{ Method = 'manual'; Path = 'C:\m\PSWorktree'; Clone = ''; Global = $false } }
+        Get-WtOutput { wt update } | Should -Match 'download PSWorktree-99\.0\.0\.zip'
+    }
+
+    It 'wt update with Scoop asks, then refreshes the bucket and updates in a child process' {
+        Mock -ModuleName PSWorktree Get-WtInstallMethod { [pscustomobject]@{ Method = 'scoop'; Path = 'C:\s\apps\psworktree\current'; Clone = ''; Global = $false } }
+        Mock -ModuleName PSWorktree Get-WtScoopInstalledVersion { [version]'99.0.0' }
+        Mock -ModuleName PSWorktree Read-Host { 'n' }
+        Get-WtOutput { wt update } | Should -Match 'later: scoop update; scoop update psworktree'
+        Should -Invoke -ModuleName PSWorktree Invoke-WtScoopUpdate -Times 0 -Exactly
+        Get-WtOutput { wt update -Yes } | Should -Match 'updated to 99\.0\.0'
+        Should -Invoke -ModuleName PSWorktree Invoke-WtScoopUpdate -Times 1 -Exactly
+    }
+
+    It 'wt update does not claim success when Scoop kept the old version (a stale bucket)' {
+        Mock -ModuleName PSWorktree Get-WtInstallMethod { [pscustomobject]@{ Method = 'scoop'; Path = 'C:\s\apps\psworktree\current'; Clone = ''; Global = $false } }
+        Mock -ModuleName PSWorktree Get-WtScoopInstalledVersion { [version]'1.0.0' }
+        $out = Get-WtOutput { wt update -Yes }
+        $out | Should -Not -Match 'updated to'
+        $out | Should -Match 'Scoop still has 1\.0\.0 installed, not 99\.0\.0'
+    }
+
+    It 'wt update from WSL on the Windows Scoop copy sends you to Windows' {
+        InModuleScope PSWorktree { $script:OnWindows = $false }
+        Mock -ModuleName PSWorktree Get-WtInstallMethod { [pscustomobject]@{ Method = 'scoop'; Path = '/mnt/c/Users/u/scoop/apps/psworktree/current'; Clone = ''; Global = $false } }
+        Get-WtOutput { wt update -Yes } | Should -Match 'from a Windows shell'
+        Should -Invoke -ModuleName PSWorktree Invoke-WtScoopUpdate -Times 0 -Exactly
+    }
+
+    It 'reads the version Scoop has in apps/psworktree/current, from any folder of the install' {
+        $app = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8) + '/scoop/apps/psworktree')
+        New-Item -ItemType Directory -Force -Path (Join-Path $app 'current') | Out-Null
+        Set-Content -LiteralPath (Join-Path $app 'current/PSWorktree.psd1') -Value "@{ ModuleVersion = '1.0.1' }"
+        InModuleScope PSWorktree -Parameters @{ App = $app } {
+            Get-WtScoopInstalledVersion ([pscustomobject]@{ Path = (Join-Path $App 'current') }) | Should -Be ([version]'1.0.1')
+            Get-WtScoopInstalledVersion ([pscustomobject]@{ Path = (Join-Path $App '1.0.0') }) | Should -Be ([version]'1.0.1')
+            Get-WtScoopInstalledVersion ([pscustomobject]@{ Path = (Join-Path (Split-Path $App) 'other') }) | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'runs the bucket refresh and the update in one child, through -EncodedCommand' {
+        InModuleScope PSWorktree {
+            Mock Start-Process { [pscustomobject]@{ ExitCode = 0 } }
+            # The real one, not the mock from BeforeEach.
+            & (Get-Item function:Invoke-WtScoopUpdate).ScriptBlock | Should -Be 0
+            Should -Invoke Start-Process -Times 1 -Exactly -ParameterFilter {
+                $encoded = ([string]$ArgumentList) -replace '^.*-EncodedCommand\s+', ''
+                [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded)) -eq 'scoop update; scoop update psworktree'
+            }
+        }
+    }
+
+    It 'keeps the Scoop uninstall hook silent: it runs on every update too' {
+        $manifest = Get-Content (Join-Path (Split-Path $PSScriptRoot -Parent) 'bucket/psworktree.json') -Raw | ConvertFrom-Json
+        ($manifest.post_uninstall -join "`n") | Should -Not -Match 'Write-Host'
+    }
+
+    It 'wt update says when this is the latest, and when GitHub cannot be reached' {
+        Mock -ModuleName PSWorktree Get-WtLatestRelease { [version]'0.0.1' }
+        Get-WtOutput { wt update } | Should -Match 'is the latest release'
+        Mock -ModuleName PSWorktree Get-WtLatestRelease { $null }
+        Get-WtOutput { wt update } | Should -Match 'could not reach GitHub'
+    }
+
+    It 'gives the background check a command line that imports this module and records the latest release' {
+        InModuleScope PSWorktree -Parameters @{ Psd1 = (Resolve-Path $script:ModulePath).Path } {
+            $a = Get-WtUpdateCheckArguments
+            $a | Should -Match '-NoProfile'
+            $command = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(($a -replace '^.*-EncodedCommand\s+', '')))
+            $command | Should -Match ([regex]::Escape("Import-Module '$Psd1'"))
+            $command | Should -Match 'Save-WtLatestRelease'
+        }
+    }
+
+    It 'Save-WtLatestRelease records what GitHub said, and nothing when it said nothing' {
+        $state = Join-Path $env:PSWORKTREE_HOME 'update.json'
+        InModuleScope PSWorktree { Save-WtLatestRelease }
+        (Get-Content $state -Raw | ConvertFrom-Json).latest | Should -Be '99.0.0'
+        Mock -ModuleName PSWorktree Get-WtLatestRelease { $null }
+        InModuleScope PSWorktree { Save-WtLatestRelease }
+        (Get-Content $state -Raw | ConvertFrom-Json).latest | Should -Be '99.0.0'
+    }
+
+    It 'wt update notify on|off sets the opt-in, and wt version shows it' {
+        Get-WtOutput { wt version } | Should -Match 'update notify: not set'
+        Get-WtOutput { wt update notify on } | Should -Match 'at most once a day'
+        InModuleScope PSWorktree { (Read-WtUpdateState).notify | Should -Be 'on' }
+        Get-WtOutput { wt update notify off } | Out-Null
+        InModuleScope PSWorktree { (Read-WtUpdateState).notify | Should -Be 'off' }
+        Get-WtOutput { wt update notify maybe } | Should -Match 'usage: wt update'
+        $out = Get-WtOutput { wt version }
+        $out | Should -Match 'wt \d+\.\d+\.\d+'
+        $out | Should -Match 'installed: (scoop|checkout|manual)'
+        $out | Should -Match 'update notify: off'
+    }
+
+    It 'a damaged update.json reads as none, and the next write replaces it' {
+        New-Item -ItemType Directory -Force -Path $env:PSWORKTREE_HOME | Out-Null
+        Set-Content -LiteralPath (Join-Path $env:PSWORKTREE_HOME 'update.json') -Value '{ not json'
+        InModuleScope PSWorktree { (Read-WtUpdateState).Count | Should -Be 0 }
+        Get-WtOutput { wt update notify on } | Out-Null
+        InModuleScope PSWorktree { (Read-WtUpdateState).notify | Should -Be 'on' }
+    }
+
+    Context 'the notice after a command' {
+        BeforeEach {
+            $script:savedCi = $env:CI
+            Remove-Item Env:\CI -ErrorAction SilentlyContinue
+            Remove-Item Env:\PSWORKTREE_NO_UPDATE_CHECK -ErrorAction SilentlyContinue
+            $script:now = [long]1800000000
+            Mock -ModuleName PSWorktree Test-WtConsole { $true }
+            Mock -ModuleName PSWorktree Get-WtNow { $script:now }
+            Mock -ModuleName PSWorktree Get-WtInstallMethod { [pscustomobject]@{ Method = 'scoop'; Path = 'C:\s'; Clone = ''; Global = $false } }
+        }
+        AfterEach {
+            $env:PSWORKTREE_NO_UPDATE_CHECK = '1'
+            if ($script:savedCi) { $env:CI = $script:savedCi }
+        }
+
+        It 'unset: never goes online, and tips at most once a week' {
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -Match 'tip: wt can tell you' }
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -BeNullOrEmpty }
+            $script:now += 8 * 86400
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -Match 'tip:' }
+            Should -Invoke -ModuleName PSWorktree Get-WtLatestRelease -Times 0 -Exactly
+            Should -Invoke -ModuleName PSWorktree Start-WtUpdateCheck -Times 0 -Exactly
+        }
+
+        It 'follows a command, and names git wt when that is how it was reached' {
+            $dir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            Push-Location $dir
+            try {
+                InModuleScope PSWorktree { $script:ViaGit = $true }
+                Get-WtOutput { wt list } | Should -Match 'tip: wt can tell you .* git wt update notify on'
+            }
+            finally {
+                InModuleScope PSWorktree { $script:ViaGit = $false }
+                Pop-Location
+            }
+        }
+
+        It 'on: starts a background check at most once a day, and names the update command once it found one' {
+            Get-WtOutput { wt update notify on } | Out-Null
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -BeNullOrEmpty }
+            Should -Invoke -ModuleName PSWorktree Start-WtUpdateCheck -Times 1 -Exactly
+            # What the child does, done here: record the latest release.
+            InModuleScope PSWorktree { Save-WtLatestRelease }
+            $script:now += 3600
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -Match 'wt 99\.0\.0 is out .* scoop update psworktree' }
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -BeNullOrEmpty }
+            Should -Invoke -ModuleName PSWorktree Start-WtUpdateCheck -Times 1 -Exactly
+            $script:now += 86400
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -Match 'is out' }
+            Should -Invoke -ModuleName PSWorktree Start-WtUpdateCheck -Times 2 -Exactly
+        }
+
+        It 'a failed start of the check is tried again on the next command' {
+            Mock -ModuleName PSWorktree Start-WtUpdateCheck { throw 'no pwsh' }
+            Get-WtOutput { wt update notify on } | Out-Null
+            InModuleScope PSWorktree { Invoke-WtUpdateNotice 6>&1 | Out-Null; Invoke-WtUpdateNotice 6>&1 | Out-Null }
+            Should -Invoke -ModuleName PSWorktree Start-WtUpdateCheck -Times 2 -Exactly
+        }
+
+        It 'off: silent and offline' {
+            Get-WtOutput { wt update notify off } | Out-Null
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -BeNullOrEmpty }
+            Should -Invoke -ModuleName PSWorktree Get-WtLatestRelease -Times 0 -Exactly
+            Should -Invoke -ModuleName PSWorktree Start-WtUpdateCheck -Times 0 -Exactly
+        }
+
+        It 'stays quiet in CI and without a console' {
+            $env:CI = 'true'
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -BeNullOrEmpty }
+            Remove-Item Env:\CI
+            Mock -ModuleName PSWorktree Test-WtConsole { $false }
+            InModuleScope PSWorktree { (Invoke-WtUpdateNotice 6>&1 | Out-String) | Should -BeNullOrEmpty }
+        }
+    }
+}
+
+AfterAll {
+    Remove-Item Env:\PSWORKTREE_NO_UPDATE_CHECK, Env:\PSWORKTREE_HOME -ErrorAction SilentlyContinue
 }

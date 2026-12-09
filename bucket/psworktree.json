@@ -22,11 +22,10 @@
     "if (-not $hadWt) { Remove-Module PSWorktree }"
   ],
   "post_uninstall": [
+    "# Runs on every update too, so it says nothing: a leftover profile line is harmless (README -> Uninstall).",
     "Remove-Module PSWorktree -Force -ErrorAction SilentlyContinue",
     "# Drop the 'git wt' alias if post_install set it (an update runs this, then sets it again).",
-    "if ((git config --global --get alias.wt) -match '/apps/psworktree/current/git-wt\\.ps1') { git config --global --unset alias.wt }",
-    "$profilePath = $PROFILE.CurrentUserAllHosts",
-    "if ((Test-Path $profilePath) -and (Select-String -Path $profilePath -Pattern 'Import-Module\\s+PSWorktree\\b' -Quiet)) { Write-Host \"Gone for good? The 'Import-Module PSWorktree' line in $profilePath can go too - harmless until then (-ErrorAction SilentlyContinue).\" }"
+    "if ((git config --global --get alias.wt) -match '/apps/psworktree/current/git-wt\\.ps1') { git config --global --unset alias.wt }"
   ],
   "checkver": "github",
   "autoupdate": {

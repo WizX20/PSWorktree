@@ -1,0 +1,3 @@
+- feat: `wt update` asks GitHub for the latest release and says how to update; with Scoop it offers to run `scoop update; scoop update psworktree` and checks what got installed
+- feat: `wt update notify on|off` opts in to (or out of) a check at most once a day, in the background, with a one-line notice after a later command; until you choose, a tip at most once a week
+- feat: `wt version` shows the version, how `wt` was installed and where it runs from

@@ -42,7 +42,7 @@ That is the whole setup. The install:
 
 Your PowerShell profile is not touched. For plain `wt`, which can also cd, see [the `wt` command](#optional-the-wt-command) below.
 
-Update with `scoop update psworktree`; `scoop uninstall psworktree` takes the alias away again.
+Update with `git wt update` (or `scoop update; scoop update psworktree` — the bare `scoop update` refreshes the bucket, without it Scoop can miss a release that is only minutes old); `scoop uninstall psworktree` takes the alias away again. See [Updates and privacy](#updates-and-privacy) for the daily check you can opt in to.
 
 Upgrading from 1.1 or older? Those versions put the `Import-Module PSWorktree` line in your profile themselves. It stays, so `wt` keeps working, and the update adds `git wt` next to it.
 
@@ -108,6 +108,8 @@ Coming later. Until then use Scoop or the manual install.
    ```
 
    The alias names that folder; extract a new version somewhere else and run `wt install git` again.
+
+   `wt update` tells you when a newer zip is out.
 
 ### From a checkout
 
@@ -177,10 +179,16 @@ USAGE:
   wt install bash             set up the 'wt' function for bash: a line in ~/.bashrc
                               that sources wt.sh, which runs 'git wt' and cd's after it
   wt uninstall git|profile|bash   take any of them out again
+  wt update                   ask GitHub for the latest release and say how to update -
+                              with Scoop it offers to run 'scoop update; scoop update
+                              psworktree' and checks what got installed
+  wt update notify on|off     opt in to (or out of) a check at most once a day
+  wt version                  version, how it was installed, where it runs from
   wt help | -h | --help       show this help ('git wt --help' is answered by git itself)
 
 NOTES:
-  - <name> is the worktree directory basename; Tab-completion is available.
+  - <name> is the worktree directory basename; Tab-completion is available. A command
+    wins over a worktree of the same name: a worktree called 'update' is 'wt upd'.
   - the picker filters as you type: the characters must appear in the name or branch
     in order, but not next to each other ('e94' finds EDU-9942-...), and spaces are
     ignored; rows carrying the filter literally are listed first. ESC clears an active
@@ -232,6 +240,11 @@ NOTES:
     WSL: install pwsh in the distro and run 'install git' and 'install bash' from there;
     keep the repos on the Linux side - worktrees that Windows git made carry C:/ paths
     Linux git cannot follow, and the other way round.
+  - nothing goes online unless you ask: 'wt update' checks once, 'wt update notify on'
+    daily, in the background - its answer shows after a later command. It is one HEAD
+    request to GitHub's releases page; no telemetry. Without either, wt prints a tip
+    about it at most once a week; 'wt update notify off' stops that too. What it keeps:
+    %LOCALAPPDATA%\PSWorktree\update.json (Linux: ~/.local/share/PSWorktree).
   - module: C:\Users\you\scoop\apps\psworktree\current
   - project: https://github.com/WizX20/PSWorktree
 ```
@@ -246,10 +259,17 @@ Claude Code isolates parallel sessions in git worktrees under `<repo>/.claude/wo
 - **Hooks that never ran** — repos that initialise a worktree from a `post-checkout` hook silently skip it when `core.hooksPath` is not wired up; `wt add` warns when it sees a `.githooks` folder without that setting.
 - **Long names** — `wt add` warns when a worktree name is over 30 characters: deep build trees (`node_modules`, `obj`) under a long path blow past `MAX_PATH` on Windows.
 
+## Updates and privacy
+
+`wt` never goes online on its own. `wt update` checks once, when you type it; `wt update notify on` lets it check at most once a day — in a hidden background process, so no command ever waits for GitHub — and print one line after a later command when a newer release is out. Until you choose, `wt` prints a tip about this at most once a week; `wt update notify off` stops both the check and the tip. The check is a single HEAD request to `https://github.com/WizX20/PSWorktree/releases/latest` — GitHub sees an IP address and a user agent, nothing else is sent. What it remembers (the choice, when it last checked, the latest version it saw) sits in `update.json` under `%LOCALAPPDATA%\PSWorktree` (`~/.local/share/PSWorktree` on Linux); `wt version` shows where.
+
+`wt update` knows how `wt` was installed: with Scoop it offers to run `scoop update; scoop update psworktree` (in a child process, so the update can replace the module that is running; a global install gets the command to run from an elevated shell instead) and then checks which version Scoop really installed, in a git checkout it tells you to `git pull`, and for a manual install it points at the download.
+
 ## Uninstall
 
 - **Scoop:** `scoop uninstall psworktree` — the `git wt` alias goes with it. If you added the `wt` command or the bash function, run `wt uninstall profile` / `wt uninstall bash` first. Leftovers are harmless, so deleting them later is fine too: the profile line carries `-ErrorAction SilentlyContinue`, and the `.bashrc` line checks that `wt.sh` still exists.
 - **Manual:** `wt uninstall git`, `wt uninstall profile` and `wt uninstall bash`, then delete the `PSWorktree` folder from your modules directory.
+- The update-check state lives in `%LOCALAPPDATA%\PSWorktree` (`~/.local/share/PSWorktree` on Linux); delete that folder too if you want nothing left. It appears the first time `wt` prints the tip or you run `wt update`.
 
 ## Contributing
 
