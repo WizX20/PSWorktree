@@ -16,6 +16,8 @@
 #   wt clean [base]       remove worktrees whose branch landed upstream (incl. squash-merges)
 #   wt install git|profile|bash   set up `git wt` (global git alias), the `wt` command (profile
 #                                 line) or the `wt` bash function (~/.bashrc line, wt.sh)
+#   wt update [notify on|off]     check for a new release / opt in to a daily check
+#   wt version            version and install method
 
 # Set by git-wt.ps1: running under `git wt`, in a child process of git.
 $script:ViaGit = $false
@@ -1235,6 +1237,244 @@ function Uninstall-WtBash {
     [System.IO.File]::WriteAllText($path, $text, $p.Encoding)
     Write-Host "removed the wt function from $path - open bash shells keep it until they close (or: unset -f wt)" -ForegroundColor Green
 }
+$script:ProjectUrl = 'https://github.com/WizX20/PSWorktree'
+function Get-WtCommandName {
+    # What the user typed to get here, for the commands we suggest.
+    if ($script:ViaGit) { 'git wt' } else { 'wt' }
+}
+function Get-WtHome {
+    # The update-check state lives outside the module folder, which an update replaces.
+    # PSWORKTREE_HOME moves it (the tests point it at $TestDrive).
+    if ($env:PSWORKTREE_HOME) { return $env:PSWORKTREE_HOME }
+    $base = [Environment]::GetFolderPath('LocalApplicationData')
+    if (-not $base) { $base = Join-Path $HOME '.local/share' }
+    Join-Path $base 'PSWorktree'
+}
+function Read-WtUpdateState {
+    # update.json as a hashtable: notify ('on', 'off' or unset), lastCheck, latest, lastHint,
+    # lastNotice. A damaged file is as good as none: the next write replaces it.
+    $h = @{}
+    $path = Join-Path (Get-WtHome) 'update.json'
+    if (Test-Path -LiteralPath $path) {
+        $o = try { [System.IO.File]::ReadAllText($path) | ConvertFrom-Json } catch { $null }
+        if ($o) { foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value } }
+    }
+    $h
+}
+function Save-WtUpdateState {
+    param([hashtable]$State)
+    $dir = Get-WtHome
+    [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+    $json = ConvertTo-Json -InputObject $State -Depth 3
+    [System.IO.File]::WriteAllText((Join-Path $dir 'update.json'), $json, (New-Object System.Text.UTF8Encoding $false))
+}
+function Get-WtNow { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+function Get-WtVersion {
+    # The module's own version. Loaded without its manifest the module has none, so the
+    # manifest is the fallback.
+    $v = $MyInvocation.MyCommand.Module.Version
+    if (-not $v -or $v -eq [version]'0.0') { $v = [version](Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'PSWorktree.psd1')).ModuleVersion }
+    $v
+}
+function Get-WtInstallMethod {
+    # How this copy got here, from the module folder: Scoop (apps/psworktree, or the modules
+    # junction pointing there), a checkout (src/PSWorktree of a git clone, junctioned by
+    # `task link` or loaded by path), or anything else - a manual zip install.
+    param([string]$Root = $PSScriptRoot)
+    $dir = $Root
+    $item = Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkType -and $item.Target) { $dir = [string](@($item.Target)[0]) }
+    $r = [pscustomobject]@{ Method = 'manual'; Path = $dir; Clone = ''; Global = $false }
+    if ((ConvertTo-Slash $dir) -match '/apps/psworktree(/|$)') {
+        # `scoop install -g` lands in SCOOP_GLOBAL, by default ProgramData\scoop; updating that
+        # takes --global and an elevated shell.
+        $r.Method = 'scoop'
+        $globalDir = if ($env:SCOOP_GLOBAL) { $env:SCOOP_GLOBAL } else { Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'scoop' }
+        $r.Global = (ConvertTo-Slash $dir).StartsWith((ConvertTo-Slash $globalDir).TrimEnd('/') + '/', [System.StringComparison]::OrdinalIgnoreCase)
+        return $r
+    }
+    $parent = Split-Path $dir -Parent
+    if ($parent -and (Split-Path $parent -Leaf) -eq 'src') {
+        $clone = Split-Path $parent -Parent
+        # .git is a folder in a clone and a file in a worktree of one: either will do.
+        if ($clone -and (Test-Path -LiteralPath (Join-Path $clone '.git'))) { $r.Method = 'checkout'; $r.Clone = $clone }
+    }
+    $r
+}
+# Scoop refreshes its copy of a bucket only on a bare `scoop update` (or once its last one is a few
+# hours old): right after a release, `scoop update psworktree` alone still reads the old manifest
+# and calls the old version the latest.
+$script:WtScoopUpdate = 'scoop update; scoop update psworktree'
+function Get-WtUpdateCommand {
+    param([object]$How)
+    switch ($How.Method) {
+        'scoop' { if ($How.Global) { "$script:WtScoopUpdate --global (as administrator)" } else { $script:WtScoopUpdate } }
+        'checkout' { "git -C '$($How.Clone)' pull" }
+        default { "$(Get-WtCommandName) update" }
+    }
+}
+function Get-WtLatestRelease {
+    # The newest release's version, read from where github.com/<repo>/releases/latest redirects
+    # (.../releases/tag/v1.2.0): one HEAD request, no API and so no rate limit, a short timeout.
+    # $null when offline, blocked, or there is no release yet.
+    param([int]$TimeoutMs = 2500)
+    try {
+        if ($PSVersionTable.PSEdition -ne 'Core') {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        $req = [System.Net.HttpWebRequest]::Create("$script:ProjectUrl/releases/latest")
+        $req.Method = 'HEAD'; $req.AllowAutoRedirect = $false; $req.Timeout = $TimeoutMs
+        $req.UserAgent = "PSWorktree/$(Get-WtVersion)"
+        $res = $req.GetResponse()
+        try { $loc = [string]$res.Headers['Location'] } finally { $res.Close() }
+        if ($loc -match '/tag/v?(\d+\.\d+\.\d+)$') { return [version]$Matches[1] }
+    }
+    catch { return $null }
+    $null
+}
+function Invoke-WtScoopUpdate {
+    # In a child process: Scoop runs in-process in PowerShell, and its uninstall step would
+    # unload the very module that is calling it. -EncodedCommand keeps the ';' in one piece.
+    $exe = if (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($script:WtScoopUpdate))
+    $p = Start-Process -FilePath $exe -ArgumentList "-NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded" -NoNewWindow -Wait -PassThru
+    $p.ExitCode
+}
+function Get-WtScoopInstalledVersion {
+    # The version in apps/psworktree/current - after an update, what Scoop really installed.
+    param([object]$How)
+    $app = $How.Path -replace '(?i)([\\/]apps[\\/]psworktree)([\\/].*)?$', '$1'
+    $psd1 = Join-Path (Join-Path $app 'current') 'PSWorktree.psd1'
+    if (-not (Test-Path -LiteralPath $psd1)) { return $null }
+    try { [version](Import-PowerShellDataFile -LiteralPath $psd1).ModuleVersion } catch { $null }
+}
+function Update-Wt {
+    param([switch]$Yes)
+    Write-Host 'asking GitHub for the latest release...' -ForegroundColor DarkGray
+    $latest = Get-WtLatestRelease -TimeoutMs 5000
+    $state = Read-WtUpdateState
+    $state.lastCheck = Get-WtNow
+    if ($latest) { $state.latest = $latest.ToString() }
+    Save-WtUpdateState $state
+    if (-not $latest) { Write-Host "could not reach GitHub, or there is no release yet - $script:ProjectUrl/releases" -ForegroundColor Yellow; return }
+    $have = Get-WtVersion
+    if ($latest -le $have) { Write-Host "wt $have is the latest release" -ForegroundColor Green; return }
+    Write-Host "wt $latest is out (you have $have)" -ForegroundColor Cyan
+    $how = Get-WtInstallMethod
+    switch ($how.Method) {
+        'scoop' {
+            if (-not $script:OnWindows) {
+                # WSL pointed at the Windows copy: Scoop lives on the other side.
+                Write-Host "this is the Scoop install of Windows - update it from a Windows shell: $script:WtScoopUpdate" -ForegroundColor DarkGray
+                return
+            }
+            if ($how.Global) {
+                Write-Host "this is a global Scoop install - from an elevated shell: $script:WtScoopUpdate --global" -ForegroundColor DarkGray
+                return
+            }
+            if (-not $Yes -and (Read-Host "run '$script:WtScoopUpdate' now? [y/N]").Trim().ToLowerInvariant() -notin 'y', 'yes') {
+                Write-Host "later: $script:WtScoopUpdate" -ForegroundColor DarkGray
+                return
+            }
+            $code = Invoke-WtScoopUpdate
+            # Scoop's exit code says little ("latest version" is a success too): what is installed now?
+            $now = Get-WtScoopInstalledVersion $how
+            if ($now -and $now -ge $latest) {
+                $tail = if ($script:ViaGit) { "'git wt' has it already" } else { 'new shells have it; for this one: Import-Module PSWorktree -Force' }
+                Write-Host "updated to $now - $tail" -ForegroundColor Green
+            }
+            elseif ($code -ne 0) { Write-Host "'$script:WtScoopUpdate' failed (exit code $code)" -ForegroundColor Red }
+            else { Write-Host "Scoop still has $now installed, not $latest - try again in a minute: $script:WtScoopUpdate" -ForegroundColor Yellow }
+        }
+        'checkout' {
+            Write-Host "this copy is a git checkout - update it yourself: git -C '$($how.Clone)' pull" -ForegroundColor DarkGray
+        }
+        default {
+            Write-Host "download PSWorktree-$latest.zip from $script:ProjectUrl/releases/latest" -ForegroundColor DarkGray
+            Write-Host "and extract its PSWorktree folder over $($how.Path)" -ForegroundColor DarkGray
+        }
+    }
+}
+function Invoke-WtUpdate {
+    param([string]$Sub, [string]$Value, [switch]$Yes)
+    if (-not $Sub) { Update-Wt -Yes:$Yes; return }
+    if ($Sub -eq 'notify' -and $Value -in 'on', 'off') {
+        $state = Read-WtUpdateState
+        $state.notify = $Value.ToLowerInvariant()
+        Save-WtUpdateState $state
+        if ($state.notify -eq 'on') { Write-Host 'wt now asks GitHub for a new release at most once a day, after a command' -ForegroundColor Green }
+        else { Write-Host 'wt no longer looks for new releases on its own' -ForegroundColor Green }
+        return
+    }
+    Write-Host "usage: $(Get-WtCommandName) update | $(Get-WtCommandName) update notify on|off" -ForegroundColor Yellow
+}
+function Save-WtLatestRelease {
+    # What the background check runs: ask GitHub, record the answer for the next command.
+    $latest = Get-WtLatestRelease -TimeoutMs 10000
+    if (-not $latest) { return }
+    $state = Read-WtUpdateState
+    $state.latest = $latest.ToString()
+    Save-WtUpdateState $state
+}
+function Get-WtUpdateCheckArguments {
+    # The command line of the background check: this module, imported by path, records the latest
+    # release. -EncodedCommand, so no path or quote in it needs escaping on the way through.
+    $psd1 = (Join-Path $PSScriptRoot 'PSWorktree.psd1').Replace("'", "''")
+    $command = "Import-Module '$psd1'; & (Get-Module PSWorktree) { Save-WtLatestRelease }"
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command))
+    "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
+}
+function Start-WtUpdateCheck {
+    # The daily check runs in a windowless child process of the same PowerShell: the request -
+    # DNS included, which the timeout does not cover on 5.1 - never holds the prompt up, and it
+    # outlives the process of 'git wt'. Process.Start rather than Start-Process: faster to start.
+    $exe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $psi = New-Object System.Diagnostics.ProcessStartInfo -ArgumentList $exe, (Get-WtUpdateCheckArguments)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    [System.Diagnostics.Process]::Start($psi).Dispose()
+}
+function Invoke-WtUpdateNotice {
+    # After a command. Opted in: at most once a day, start a check in the background, and say so
+    # when the last one found a newer release. Unset: never online, but a tip at most once a
+    # week. Off: nothing at all.
+    if ($env:CI -or $env:PSWORKTREE_NO_UPDATE_CHECK) { return }
+    if (-not (Test-WtConsole)) { return }
+    $state = Read-WtUpdateState
+    if ($state.notify -eq 'off') { return }
+    $now = Get-WtNow
+    $name = Get-WtCommandName
+    if ($state.notify -ne 'on') {
+        if ($now - [long]$state.lastHint -lt 7 * 86400) { return }
+        $state.lastHint = $now
+        Save-WtUpdateState $state
+        Write-Host "tip: wt can tell you when a new version is out - $name update notify on (asks GitHub at most once a day), or check now: $name update" -ForegroundColor DarkGray
+        return
+    }
+    if ($now - [long]$state.lastCheck -ge 86400) {
+        # Recorded before the child starts, so the next command does not start another.
+        $state.lastCheck = $now
+        Save-WtUpdateState $state
+        try { Start-WtUpdateCheck }
+        catch { $state.lastCheck = 0; Save-WtUpdateState $state }   # no child: try again next time
+    }
+    $v = $null
+    $have = Get-WtVersion
+    if (-not [version]::TryParse([string]$state.latest, [ref]$v) -or $v -le $have) { return }
+    if ($now - [long]$state.lastNotice -lt 86400) { return }
+    $state.lastNotice = $now
+    Save-WtUpdateState $state
+    Write-Host "wt $v is out (you have $have) - update: $(Get-WtUpdateCommand (Get-WtInstallMethod))   (or: $name update)" -ForegroundColor Cyan
+}
+function Show-WtVersion {
+    $how = Get-WtInstallMethod
+    Write-Host "wt $(Get-WtVersion)" -ForegroundColor Green
+    Write-Host "  installed: $($how.Method) - $($how.Path)" -ForegroundColor DarkGray
+    Write-Host "  PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))" -ForegroundColor DarkGray
+    $notify = (Read-WtUpdateState).notify
+    if (-not $notify) { $notify = 'not set' }
+    Write-Host "  update notify: $notify - $(Join-Path (Get-WtHome) 'update.json')" -ForegroundColor DarkGray
+}
 function Invoke-WtSetup {
     param([string]$Verb, [string]$What, [switch]$Force)
     switch ("$Verb $What") {
@@ -1290,10 +1530,16 @@ USAGE:
   wt install bash             set up the 'wt' function for bash: a line in ~/.bashrc
                               that sources wt.sh, which runs 'git wt' and cd's after it
   wt uninstall git|profile|bash   take any of them out again
+  wt update                   ask GitHub for the latest release and say how to update -
+                              with Scoop it offers to run 'scoop update; scoop update
+                              psworktree' and checks what got installed
+  wt update notify on|off     opt in to (or out of) a check at most once a day
+  wt version                  version, how it was installed, where it runs from
   wt help | -h | --help       show this help ('git wt --help' is answered by git itself)
 
 NOTES:
-  - <name> is the worktree directory basename; Tab-completion is available.
+  - <name> is the worktree directory basename; Tab-completion is available. A command
+    wins over a worktree of the same name: a worktree called 'update' is 'wt upd'.
   - the picker filters as you type: the characters must appear in the name or branch
     in order, but not next to each other ('e94' finds EDU-9942-...), and spaces are
     ignored; rows carrying the filter literally are listed first. ESC clears an active
@@ -1345,6 +1591,11 @@ NOTES:
     WSL: install pwsh in the distro and run 'install git' and 'install bash' from there;
     keep the repos on the Linux side - worktrees that Windows git made carry C:/ paths
     Linux git cannot follow, and the other way round.
+  - nothing goes online unless you ask: 'wt update' checks once, 'wt update notify on'
+    daily, in the background - its answer shows after a later command. It is one HEAD
+    request to GitHub's releases page; no telemetry. Without either, wt prints a tip
+    about it at most once a week; 'wt update notify off' stops that too. What it keeps:
+    %LOCALAPPDATA%\PSWorktree\update.json (Linux: ~/.local/share/PSWorktree).
   - module: $PSScriptRoot
   - project: https://github.com/WizX20/PSWorktree
 "@ | Write-Host
@@ -1362,23 +1613,27 @@ function wt {
         { $_ -in 'rename', 'mv' } { Rename-Worktree $Arg $Arg2 }
         { $_ -in 'clean', 'prune' } { Clear-MergedWorktrees -Base $Arg -DryRun:$DryRun -Yes:$Yes -IncludeGone:$IncludeGone -KeepBranch:$KeepBranch -NoFetch:$NoFetch -Force:$Force -Orphans:$Orphans }
         { $_ -in 'install', 'uninstall' } { Invoke-WtSetup $Command $Arg -Force:$Force }
+        'update' { Invoke-WtUpdate $Arg $Arg2 -Yes:$Yes; return }
+        { $_ -in 'version', '--version' } { Show-WtVersion }
         default {
             $m = Resolve-Worktree $Command
             if ($m) { Set-WtLocation $m.Path } else { Write-Host "no worktree '$Command'" -ForegroundColor Yellow }
         }
     }
+    Invoke-WtUpdateNotice
 }
 Register-ArgumentCompleter -CommandName wt -ParameterName Command -ScriptBlock {
     param($c, $p, $word)
     # Names one by one: outside a repo `(Get-Worktrees).Name` is $null, and a $null completion
     # throws - PowerShell then falls back to file names.
-    @('list', 'add', 'checkout', 'rm', 'rename', 'clean', 'install', 'uninstall', '--help') + @(Get-Worktrees | ForEach-Object { $_.Name }) | Where-Object { Test-WtPrefix $_ $word } | ForEach-Object {
+    @('list', 'add', 'checkout', 'rm', 'rename', 'clean', 'install', 'uninstall', 'update', 'version', '--help') + @(Get-Worktrees | ForEach-Object { $_.Name }) | Where-Object { Test-WtPrefix $_ $word } | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
 }
 Register-ArgumentCompleter -CommandName wt -ParameterName Arg -ScriptBlock {
     param($c, $p, $word, $ast, $bound)
     if ($bound['Command'] -in 'install', 'uninstall') { $names = 'git', 'profile', 'bash' }
+    elseif ($bound['Command'] -eq 'update') { $names = @('notify') }
     elseif ($bound['Command'] -in 'add', 'checkout', 'co') {
         $taken = (Get-Worktrees).Branch
         $names = git for-each-ref --format='%(refname:short)' refs/heads refs/remotes 2>$null |
