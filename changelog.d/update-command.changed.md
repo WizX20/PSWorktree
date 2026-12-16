@@ -1,1 +1,0 @@
-- chore: the Scoop uninstall hook no longer prints the profile-line reminder - it ran on every update too
